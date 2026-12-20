@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../core/utils/profile_storage.dart';
 import '../../providers/auth_provider.dart';
+import '../../providers/classroom_provider.dart';
 import '../../providers/user_provider.dart';
 import '../../shared/widgets/loader_widget.dart';
 import '../../shared/widgets/skeleton_loader.dart';
@@ -119,6 +120,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> {
                               ),
                               Row(
                                 children: [
+                                  const _MessagesButton(),
+                                  const SizedBox(width: 10),
                                   GestureDetector(
                                     onTap: () => context.go('/profile'),
                                     child: SizedBox(
@@ -355,6 +358,69 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> {
                   ],
                 ),
               ),
+      ),
+    );
+  }
+}
+
+/// Message center entry; watching the list keeps its 15 s poll alive while
+/// home is on screen, so the badge stays current.
+class _MessagesButton extends ConsumerWidget {
+  const _MessagesButton();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final unread =
+        ref.watch(classroomListProvider.select((s) => s.totalUnread));
+    return GestureDetector(
+      key: const Key('home-messages'),
+      onTap: () => context.push('/messages'),
+      child: SizedBox(
+        width: 36,
+        height: 36,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: const Color(0xFFEDE9FF),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.chat_bubble_rounded,
+                color: Color(0xFF6C5CE7),
+                size: 19,
+              ),
+            ),
+            if (unread > 0)
+              Positioned(
+                top: -4,
+                right: -6,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                  constraints:
+                      const BoxConstraints(minWidth: 18, minHeight: 18),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEF2E73),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: Colors.white, width: 1.5),
+                  ),
+                  child: Text(
+                    unread > 99 ? '99+' : '$unread',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.montserrat(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

@@ -58,6 +58,8 @@ import '../../features/leaderboard/leaderboard_screen.dart';
 import '../../features/profile/avatar_editor_screen.dart';
 import '../../features/payment/premium_screen.dart';
 import '../../features/payment/checkout_screen.dart';
+import '../../features/classroom/classroom_list_screen.dart';
+import '../../features/classroom/classroom_chat_screen.dart';
 import '../../data/models/payment_model.dart';
 
 class _RouterNotifier extends ChangeNotifier {
@@ -373,6 +375,15 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/leaderboard',
         builder: (context, state) => const LeaderBoardScreen(),
+      ),
+      GoRoute(
+        path: '/messages',
+        builder: (context, state) => const ClassroomListScreen(),
+      ),
+      GoRoute(
+        path: '/messages/:id',
+        builder: (context, state) =>
+            ClassroomChatScreen(classroomId: state.pathParameters['id']!),
       ),
       GoRoute(
         path: '/premium',
