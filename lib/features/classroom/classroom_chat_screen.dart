@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_colors.dart';
 import '../../data/models/classroom_model.dart';
 import '../../providers/classroom_provider.dart';
 import '../../shared/widgets/loader_widget.dart';
+import 'chat_attachments.dart';
+import 'chat_composer.dart';
+import 'chat_sheets.dart';
 import 'classroom_format.dart';
 
-const _chatBg = Color(0xFFF4F1FB);
+const _chatBg = composerBg;
 const _mineBubble = Color(0xFF6C5CE7);
 
 class ClassroomChatScreen extends ConsumerStatefulWidget {
@@ -31,6 +35,89 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
         ref.read(chatProvider(widget.classroomId).notifier).loadOlder();
       }
     });
+    // Opened straight from a push, the list (which normally asks) was skipped.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ref.read(chatConsentProvider) == false) _askConsent();
+    });
+  }
+
+  bool _askingConsent = false;
+
+  Future<bool> _askConsent() async {
+    if (_askingConsent) return false;
+    _askingConsent = true;
+    try {
+      return await showChatConsentDialog(context, ref);
+    } finally {
+      _askingConsent = false;
+    }
+  }
+
+  /// Shows [err] from a send; null means it went. A missing consent opens
+  /// the notice instead of a toast.
+  bool _handleSendResult(String? err) {
+    if (err == null) return true;
+    if (!mounted) return false;
+    if (err == ChatNotifier.consentRequired) {
+      ref.read(chatConsentProvider.notifier).required();
+      _askConsent();
+    } else {
+      _toast(err);
+    }
+    return false;
+  }
+
+  Future<void> _messageMenu(ChatMessage msg, bool isGroup) async {
+    if (msg.removed) return;
+    final notifier = ref.read(chatProvider(widget.classroomId).notifier);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.white,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (msg.body.isNotEmpty)
+              ListTile(
+                leading: const Icon(Icons.copy_rounded),
+                title: const Text('Copy text'),
+                onTap: () => Navigator.pop(context, 'copy'),
+              ),
+            if (msg.isMine)
+              ListTile(
+                key: const Key('menu-info'),
+                leading: const Icon(Icons.info_outline_rounded),
+                title: const Text('Message info'),
+                onTap: () => Navigator.pop(context, 'info'),
+              )
+            else
+              ListTile(
+                key: const Key('menu-report'),
+                leading: const Icon(Icons.flag_outlined, color: AppColors.incorrect),
+                title: const Text('Report',
+                    style: TextStyle(color: AppColors.incorrect)),
+                onTap: () => Navigator.pop(context, 'report'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: msg.body));
+        if (mounted) _toast('Copied');
+      case 'info':
+        showReceiptsSheet(context, notifier.receipts(msg.id));
+      case 'report':
+        final reason = await showReportDialog(context);
+        if (reason == null || !mounted) return;
+        final err = await notifier.report(msg.id, reason);
+        if (mounted) _toast(err ?? 'Reported. A school admin will review it.');
+    }
   }
 
   @override
@@ -50,7 +137,11 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
     final state = ref.watch(chatProvider(widget.classroomId));
     final notifier = ref.read(chatProvider(widget.classroomId).notifier);
     final detail = state.detail;
+    final consent = ref.watch(chatConsentProvider);
     final text = Theme.of(context).textTheme;
+    ref.listen<bool?>(chatConsentProvider, (prev, next) {
+      if (prev == null && next == false) _askConsent();
+    });
 
     Widget body;
     if (state.isLoading) {
@@ -67,8 +158,37 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
         ),
       );
     } else {
+      final Widget bottom;
+      if (detail.postingBlocked) {
+        bottom = const _Notice(
+          key: Key('chat-paused-notice'),
+          icon: Icons.pause_circle_outline_rounded,
+          text: postingBlockedText,
+        );
+      } else if (!detail.canPost) {
+        bottom = _ReadOnlyNotice(postRoles: detail.postRoles);
+      } else if (consent == false) {
+        bottom = _ConsentNeeded(onTap: _askConsent);
+      } else {
+        bottom = ChatComposer(
+          key: const Key('chat-composer'),
+          sending: state.sending,
+          canAnnounce: detail.myRole != 'family' && !detail.isDirect,
+          onError: _toast,
+          onSend: (body, announcement) async =>
+              _handleSendResult(await notifier.send(body, announcement: announcement)),
+          onSendFile: (f) async => _handleSendResult(await notifier.sendFile(
+            path: f.path,
+            name: f.name,
+            mime: f.mime,
+            kind: f.kind,
+            durationMs: f.durationMs,
+          )),
+        );
+      }
       body = Column(
         children: [
+          const _TransparencyLine(),
           Expanded(
             child: state.messages.isEmpty
                 ? Center(
@@ -79,21 +199,29 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
                     messages: state.messages,
                     controller: _scroll,
                     loadingOlder: state.loadingOlder,
+                    onLongPress: (m) => _messageMenu(m, !detail.isDirect),
+                    onTapMine: (m) =>
+                        showReceiptsSheet(context, notifier.receipts(m.id)),
                   ),
           ),
-          if (detail.canPost)
-            _Composer(
-              key: const Key('chat-composer'),
-              sending: state.sending,
-              canAnnounce: detail.myRole != 'family',
-              onSend: (body, announcement) async {
-                final err = await notifier.send(body, announcement: announcement);
-                if (err != null && mounted) _toast(err);
-                return err == null;
-              },
-            )
-          else
-            _ReadOnlyNotice(postRoles: detail.postRoles),
+          if (state.uploading != null)
+            Container(
+              key: const Key('chat-uploading'),
+              color: _chatBg,
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+              child: Row(
+                children: [
+                  const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+                  const SizedBox(width: 8),
+                  Text(state.uploading!,
+                      style: text.bodySmall?.copyWith(color: AppColors.grey600)),
+                ],
+              ),
+            ),
+          bottom,
         ],
       );
     }
@@ -131,7 +259,9 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
                     ),
                     if (detail != null)
                       Text(
-                        '${detail.members.length} members · tap for info',
+                        detail.isDirect
+                            ? roleLabel(detail.otherMember?.role ?? 'teacher')
+                            : '${detail.members.length} members · tap for info',
                         style: text.bodySmall?.copyWith(color: AppColors.grey600),
                       ),
                   ],
@@ -155,7 +285,7 @@ class _ClassroomChatScreenState extends ConsumerState<ClassroomChatScreen> {
                 _toast(err ?? (muting ? 'Notifications muted' : 'Notifications on'));
               },
             ),
-          if (detail != null)
+          if (detail != null && !detail.isDirect)
             IconButton(
               tooltip: 'Members',
               icon: const Icon(Icons.group_outlined),
@@ -247,11 +377,15 @@ class _MessageList extends StatelessWidget {
   final List<ChatMessage> messages;
   final ScrollController controller;
   final bool loadingOlder;
+  final void Function(ChatMessage) onLongPress;
+  final void Function(ChatMessage) onTapMine;
 
   const _MessageList({
     required this.messages,
     required this.controller,
     required this.loadingOlder,
+    required this.onLongPress,
+    required this.onTapMine,
   });
 
   List<_Row> _rows() {
@@ -293,9 +427,14 @@ class _MessageList extends StatelessWidget {
         final row = rows[i];
         return switch (row) {
           _DayRow(:final day) => _DaySeparator(day: day),
-          _MsgRow(:final msg, :final showSender) => msg.isAnnouncement
-              ? _AnnouncementCard(msg: msg)
-              : _Bubble(msg: msg, showSender: showSender),
+          _MsgRow(:final msg, :final showSender) => GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onLongPress: msg.removed ? null : () => onLongPress(msg),
+              onTap: msg.isMine && !msg.removed ? () => onTapMine(msg) : null,
+              child: msg.isAnnouncement
+                  ? _AnnouncementCard(msg: msg)
+                  : _Bubble(msg: msg, showSender: showSender),
+            ),
         };
       },
     );
@@ -381,7 +520,7 @@ class _Bubble extends StatelessWidget {
               ),
             ],
           )
-        : Text(msg.body, style: text.bodyMedium?.copyWith(color: fg, height: 1.35));
+        : _content(msg, fg, text);
 
     return Align(
       key: ValueKey('msg-${msg.id}'),
@@ -431,14 +570,164 @@ class _Bubble extends StatelessWidget {
               Align(
                 alignment: Alignment.bottomRight,
                 widthFactor: 1,
-                child: Text(
-                  bubbleTime(msg.createdAt),
-                  style: text.labelSmall?.copyWith(color: timeColor, fontSize: 10),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (mine && msg.readBy != null && !msg.removed) ...[
+                      Text(
+                        'Read by ${msg.readBy!.count} of ${msg.readBy!.total}',
+                        key: const Key('msg-read-by'),
+                        style: text.labelSmall?.copyWith(color: timeColor, fontSize: 10),
+                      ),
+                      Text(' · ',
+                          style: text.labelSmall?.copyWith(color: timeColor, fontSize: 10)),
+                    ],
+                    Text(
+                      bubbleTime(msg.createdAt),
+                      style: text.labelSmall?.copyWith(color: timeColor, fontSize: 10),
+                    ),
+                    if (mine && msg.status != null && !msg.removed) ...[
+                      const SizedBox(width: 3),
+                      _Ticks(status: msg.status!),
+                    ],
+                  ],
                 ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+Widget _content(ChatMessage msg, Color fg, TextTheme text) {
+  final caption = msg.body.isEmpty
+      ? null
+      : Text(msg.body, style: text.bodyMedium?.copyWith(color: fg, height: 1.35));
+  final a = msg.attachment;
+  if (a == null) return caption ?? const SizedBox.shrink();
+  final Widget media = switch (msg.kind) {
+    'image' => ChatImageThumb(attachment: a),
+    'voice' => ChatVoicePlayer(attachment: a, mine: msg.isMine),
+    _ => ChatDocumentCard(attachment: a, mine: msg.isMine),
+  };
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      media,
+      // The server makes an uncaptioned attachment's body empty; never echo
+      // the file name back as a caption.
+      if (caption != null) ...[const SizedBox(height: 6), caption],
+    ],
+  );
+}
+
+/// ✓ sent, ✓✓ delivered, blue ✓✓ read.
+class _Ticks extends StatelessWidget {
+  final String status;
+  const _Ticks({required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, color, label) = switch (status) {
+      'read' => (Icons.done_all_rounded, readTickColor, 'Read'),
+      'delivered' => (Icons.done_all_rounded, Colors.white70, 'Delivered'),
+      _ => (Icons.done_rounded, Colors.white70, 'Sent'),
+    };
+    return Semantics(
+      label: label,
+      child: Icon(icon, key: Key('tick-$status'), size: 15, color: color),
+    );
+  }
+}
+
+class _TransparencyLine extends StatelessWidget {
+  const _TransparencyLine();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('chat-transparency'),
+      width: double.infinity,
+      color: const Color(0xFFFFF7E6),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.visibility_outlined, size: 14, color: Color(0xFFB45309)),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              transparencyText,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: const Color(0xFFB45309), fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Notice extends StatelessWidget {
+  final IconData icon;
+  final String text;
+  const _Notice({super.key, required this.icon, required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      color: Colors.white,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 18, color: AppColors.review),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              text,
+              textAlign: TextAlign.center,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodyMedium
+                  ?.copyWith(color: AppColors.grey800, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConsentNeeded extends StatelessWidget {
+  final VoidCallback onTap;
+  const _ConsentNeeded({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('chat-consent-needed'),
+      width: double.infinity,
+      color: Colors.white,
+      padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+      child: Row(
+        children: [
+          const Icon(Icons.visibility_outlined, size: 18, color: AppColors.grey600),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('Accept the notice to send messages',
+                style: Theme.of(context)
+                    .textTheme
+                    .bodyMedium
+                    ?.copyWith(color: AppColors.grey600)),
+          ),
+          TextButton(onPressed: onTap, child: const Text('Read notice')),
+        ],
       ),
     );
   }
@@ -527,121 +816,6 @@ class _ReadOnlyNotice extends StatelessWidget {
                   .textTheme
                   .bodyMedium
                   ?.copyWith(color: AppColors.grey600),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Composer extends StatefulWidget {
-  final bool sending;
-  final bool canAnnounce;
-  final Future<bool> Function(String body, bool announcement) onSend;
-
-  const _Composer({
-    super.key,
-    required this.sending,
-    required this.canAnnounce,
-    required this.onSend,
-  });
-
-  @override
-  State<_Composer> createState() => _ComposerState();
-}
-
-class _ComposerState extends State<_Composer> {
-  final _controller = TextEditingController();
-  bool _announcement = false;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _send() async {
-    final body = _controller.text;
-    if (body.trim().isEmpty || widget.sending) return;
-    final ok = await widget.onSend(body, _announcement);
-    if (ok && mounted) {
-      _controller.clear();
-      setState(() => _announcement = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      color: _chatBg,
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          Expanded(
-            child: Container(
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(24),
-                border: _announcement
-                    ? Border.all(color: const Color(0xFFF5C26B), width: 1.5)
-                    : null,
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (widget.canAnnounce)
-                    IconButton(
-                      tooltip: 'Send as announcement',
-                      icon: Icon(Icons.campaign_rounded,
-                          color: _announcement ? AppColors.review : AppColors.grey400),
-                      onPressed: () => setState(() => _announcement = !_announcement),
-                    )
-                  else
-                    const SizedBox(width: 14),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('chat-input'),
-                      controller: _controller,
-                      minLines: 1,
-                      maxLines: 5,
-                      maxLength: 4000,
-                      textCapitalization: TextCapitalization.sentences,
-                      decoration: InputDecoration(
-                        hintText: _announcement ? 'Announcement' : 'Message',
-                        counterText: '',
-                        filled: false,
-                        border: InputBorder.none,
-                        focusedBorder: InputBorder.none,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Material(
-            color: AppColors.primary,
-            shape: const CircleBorder(),
-            child: InkWell(
-              key: const Key('chat-send'),
-              customBorder: const CircleBorder(),
-              onTap: widget.sending ? null : _send,
-              child: SizedBox(
-                width: 48,
-                height: 48,
-                child: widget.sending
-                    ? const Padding(
-                        padding: EdgeInsets.all(14),
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white),
-                      )
-                    : const Icon(Icons.send_rounded, color: Colors.white, size: 22),
-              ),
             ),
           ),
         ],

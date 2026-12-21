@@ -4,8 +4,19 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import '../../core/utils/emulator_firebase.dart';
 import '../../core/utils/env_config.dart';
+import 'app_badge.dart';
 import 'classroom_api.dart';
 import 'firebase_auth_service.dart';
+
+/// A push while the app is in the background or killed. Alert pushes are
+/// drawn by the system from their `notification` block; during a school's
+/// quiet hours the server sends families data-only pushes instead, which the
+/// system never shows, and this is all they do: set the icon badge. Nothing
+/// here may post a notification of its own, or quiet hours would ring.
+@pragma('vm:entry-point')
+Future<void> classroomBackgroundPush(RemoteMessage message) async {
+  await AppBadge.setFromPushData(message.data);
+}
 
 /// FCM for classroom chat. Polling is the real-time channel; a push only makes
 /// the open chat/list refresh now instead of on its next tick, and a tapped
@@ -45,7 +56,11 @@ class PushService {
     if (_started || !_enabled) return;
     _started = true;
     try {
+      FirebaseMessaging.onBackgroundMessage(classroomBackgroundPush);
+      // Foreground: FCM never draws a banner for an app in front, alert or
+      // data-only alike, so both just refresh the badge and the open screens.
       FirebaseMessaging.onMessage.listen((m) {
+        AppBadge.setFromPushData(m.data);
         final id = _classroomId(m);
         if (id != null) _classroomMessages.add(id);
       });

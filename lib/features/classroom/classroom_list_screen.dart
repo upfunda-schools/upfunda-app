@@ -5,16 +5,60 @@ import '../../core/theme/app_colors.dart';
 import '../../data/models/classroom_model.dart';
 import '../../providers/classroom_provider.dart';
 import '../../shared/widgets/loader_widget.dart';
+import 'chat_sheets.dart';
+import 'classroom_contacts_screen.dart';
 import 'classroom_format.dart';
 
 /// The message center: every classroom this login belongs to.
-class ClassroomListScreen extends ConsumerWidget {
+class ClassroomListScreen extends ConsumerStatefulWidget {
   const ClassroomListScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ClassroomListScreen> createState() => _ClassroomListScreenState();
+}
+
+class _ClassroomListScreenState extends ConsumerState<ClassroomListScreen> {
+  bool _asked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Re-check each time Messages opens: another device may have accepted.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final consent = ref.read(chatConsentProvider);
+      if (consent == false) {
+        _ask();
+      } else {
+        ref.read(chatConsentProvider.notifier).load();
+      }
+    });
+  }
+
+  void _ask() {
+    if (_asked) return;
+    _asked = true;
+    showChatConsentDialog(context, ref);
+  }
+
+  Future<void> _newChat() async {
+    final id = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const ClassroomContactsScreen()),
+    );
+    if (id == null || !mounted) return;
+    final notifier = ref.read(classroomListProvider.notifier);
+    notifier.refresh();
+    await context.push('/messages/$id');
+    notifier.refresh();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(classroomListProvider);
     final notifier = ref.read(classroomListProvider.notifier);
+    ref.listen<bool?>(chatConsentProvider, (prev, next) {
+      if (next == false) _ask();
+    });
 
     Widget body;
     if (!state.loaded && state.error == null) {
@@ -35,7 +79,7 @@ class ClassroomListScreen extends ConsumerWidget {
         color: AppColors.primary,
         onRefresh: notifier.refresh,
         child: ListView.separated(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.fromLTRB(0, 8, 0, 88), // clear of the FAB
           itemCount: state.classrooms.length,
           separatorBuilder: (_, _) =>
               const Divider(height: 1, indent: 80, color: AppColors.grey200),
@@ -61,6 +105,14 @@ class ClassroomListScreen extends ConsumerWidget {
         surfaceTintColor: Colors.transparent,
       ),
       body: body,
+      floatingActionButton: FloatingActionButton.extended(
+        key: const Key('chat-new'),
+        onPressed: _newChat,
+        backgroundColor: AppColors.primary,
+        foregroundColor: Colors.white,
+        icon: const Icon(Icons.edit_rounded),
+        label: const Text('New chat'),
+      ),
     );
   }
 }
@@ -81,6 +133,10 @@ class _ClassroomTile extends StatelessWidget {
     String preview;
     if (last == null) {
       preview = c.description.isNotEmpty ? c.description : 'No messages yet';
+    } else if (c.isDirect) {
+      // A direct chat is named after the other person, so anyone else is me.
+      final who = last.senderName == c.name ? '' : 'You: ';
+      preview = '$who${last.body.isEmpty ? 'Removed by admin' : last.body}';
     } else if (last.body.isEmpty) {
       preview = '${last.senderName}: Removed by admin';
     } else {
